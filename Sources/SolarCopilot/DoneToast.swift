@@ -3,10 +3,108 @@ import AppKit
 /// Плашка «Claude закончил» в правом верхнем углу: текст последнего ответа, звук, клик открывает
 /// приложение, где шла сессия. Заменяет внешний terminal-notifier. Вызывается ссылкой
 /// solarcopilot://done?title=…&body=…&app=<bundle id> (в личной сборке copilotmac://) из Stop-хука Claude Code (30.11.2026).
-/// Выключатели: defaults write com.solar.copilot claudeDoneEnabled -bool false; claudeDoneSound -bool false.
+/// Выключатель: defaults com.solar.copilot claudeDoneEnabled. Звук: claudeDoneSoundMode = off | system | folder
+/// (folder = случайный файл из папки со своими звуками, claudeDoneSoundDir или Application Support/SolarCopilot/sounds).
 @MainActor
-final class DoneToast {
+final class DoneToast: NSObject {
     static let shared = DoneToast()
+
+    enum SoundMode: String { case off, system, folder }
+
+    /// Меню поменяло настройку — владелец меню перерисовывает его.
+    var onChange: (() -> Void)?
+    private var player: NSSound?
+
+    static var soundMode: SoundMode {
+        let d = UserDefaults.standard
+        if let raw = d.string(forKey: "claudeDoneSoundMode"), let m = SoundMode(rawValue: raw) { return m }
+        return (d.object(forKey: "claudeDoneSound") as? Bool ?? true) ? .system : .off   // прежний выключатель
+    }
+
+    /// Папка со своими звуками: случайный файл на каждое уведомление.
+    static var soundsDir: URL {
+        if let p = UserDefaults.standard.string(forKey: "claudeDoneSoundDir"), !p.isEmpty { return URL(fileURLWithPath: p) }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("SolarCopilot/sounds", isDirectory: true)
+    }
+
+    private static func soundFiles() -> [URL] {
+        let exts: Set<String> = ["mp3", "wav", "aiff", "aif", "m4a", "caf"]
+        let items = (try? FileManager.default.contentsOfDirectory(at: soundsDir, includingPropertiesForKeys: nil)) ?? []
+        return items.filter { exts.contains($0.pathExtension.lowercased()) }
+    }
+
+    private func playSound() {
+        switch Self.soundMode {
+        case .off: return
+        case .system: NSSound(named: "Glass")?.play()
+        case .folder:
+            if let f = Self.soundFiles().randomElement(), let snd = NSSound(contentsOf: f, byReference: true) {
+                player?.stop(); player = snd; snd.play()
+            } else {
+                NSSound(named: "Glass")?.play()   // папка пустая — обычный звук
+            }
+        }
+    }
+
+    // MARK: - Пункт меню «Звук»
+
+    func soundMenuItem() -> NSMenuItem {
+        let mode = Self.soundMode
+        let title: String
+        switch mode {
+        case .off: title = "      ⮑ Звук — выкл"
+        case .system: title = "      ⮑ Звук: стандартный ✓"
+        case .folder: title = "      ⮑ Звук: свои (\(Self.soundFiles().count)) ✓"
+        }
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        func add(_ t: String, _ sel: Selector, on: Bool = false) {
+            let i = NSMenuItem(title: t, action: sel, keyEquivalent: "")
+            i.target = self; i.state = on ? .on : .off
+            sub.addItem(i)
+        }
+        add("Без звука", #selector(setSoundOff), on: mode == .off)
+        add("Стандартный звук Mac", #selector(setSoundSystem), on: mode == .system)
+        add("Свои звуки из папки (случайный)", #selector(setSoundFolder), on: mode == .folder)
+        sub.addItem(.separator())
+        add("Выбрать папку со звуками…", #selector(chooseSoundsDir))
+        add("Открыть папку со звуками", #selector(openSoundsDir))
+        item.submenu = sub
+        return item
+    }
+
+    private func setMode(_ m: SoundMode) {
+        UserDefaults.standard.set(m.rawValue, forKey: "claudeDoneSoundMode")
+        onChange?()
+    }
+
+    @objc private func setSoundOff() { setMode(.off) }
+    @objc private func setSoundSystem() { setMode(.system); playSound() }
+    @objc private func setSoundFolder() {
+        try? FileManager.default.createDirectory(at: Self.soundsDir, withIntermediateDirectories: true)
+        setMode(.folder)
+        if Self.soundFiles().isEmpty { NSWorkspace.shared.open(Self.soundsDir) } else { playSound() }
+    }
+
+    @objc private func chooseSoundsDir() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+        panel.prompt = "Выбрать"
+        panel.message = "Папка с mp3, wav, aiff или m4a: на каждое уведомление играет случайный файл"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            UserDefaults.standard.set(url.path, forKey: "claudeDoneSoundDir")
+            setMode(.folder)
+            playSound()
+        }
+    }
+
+    @objc private func openSoundsDir() {
+        try? FileManager.default.createDirectory(at: Self.soundsDir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(Self.soundsDir)
+    }
 
     private var panel: NSPanel?
     private var hideWork: DispatchWorkItem?
@@ -74,7 +172,7 @@ final class DoneToast {
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.18; p.animator().alphaValue = 1 }, completionHandler: { p.alphaValue = 1 })
         panel = p
 
-        if d.object(forKey: "claudeDoneSound") as? Bool ?? true { NSSound(named: "Glass")?.play() }
+        playSound()
 
         let work = DispatchWorkItem { [weak self] in self?.hide() }
         hideWork = work

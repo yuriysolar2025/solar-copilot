@@ -60,8 +60,9 @@ final class CopilotBrain {
         }
         timer = t
         startScreenCapture()
-        if !FileManager.default.fileExists(atPath: resourcesDir.appendingPathComponent("persona.md").path) {
-            onStatus?("ℹ️ Использую дефолтный профиль подсказок. Свой persona.md положи в \(resourcesDir.path) — и копилот зазвучит твоим голосом.")
+        let ownProfile = (UserDefaults.standard.string(forKey: "ownerProfile") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if ownProfile.isEmpty, !FileManager.default.fileExists(atPath: resourcesDir.appendingPathComponent("persona.md").path) {
+            onStatus?("ℹ️ Подсказки пока общие. Откройте Настройки и в поле «О себе» напишите, чем занимаетесь и в чём помогать на созвонах — копилот будет подсказывать под вас.")
         }
     }
 
@@ -160,7 +161,7 @@ final class CopilotBrain {
 
     /// Транскрипт-чанк из AudioRecorder (уже отфильтрованный от галлюцинаций).
     /// Подсказка модели про метки говорящих Deepgram.
-    static let speakerHint = "строки [Спикер N] — разные голоса по распознавателю, номер сам по себе не имя; кто есть кто, понимай по смыслу (Юрий обычно ведёт разговор); строки без метки — говорящий не определён"
+    static let speakerHint = "строки [Спикер N] — разные голоса по распознавателю, номер сам по себе не имя; кто есть кто, понимай по смыслу (\(OwnerWording.nom) обычно ведёт разговор); строки без метки — говорящий не определён"
 
     func appendTranscript(_ line: String) {
         let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -243,6 +244,16 @@ final class CopilotBrain {
     /// Ресурс копилота: сначала личный файл пользователя (resourcesDir, приоритет),
     /// иначе дефолтный шаблон из бандла (`copilot-templates/` — чтобы у друга подсказки
     /// работали без личной персоны Юрия).
+    /// Персона для подсказок (0.6.1): то, что человек сам написал в Настройках в поле «О себе»,
+    /// плюс файл persona.md (свой или образец из приложения).
+    private func personaText() -> String {
+        let own = (UserDefaults.standard.string(forKey: "ownerProfile") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let file = resource("persona.md")
+        guard !own.isEmpty else { return file }
+        return "О СЕБЕ СО СЛОВ ВЛАДЕЛЬЦА (главное: по этому подбирай подсказки и сводку):\n\(own)\n\nДОПОЛНИТЕЛЬНО:\n\(file)"
+    }
+
     private func resource(_ name: String) -> String {
         let userFile = resourcesDir.appendingPathComponent(name)
         if let s = try? String(contentsOf: userFile, encoding: .utf8),
@@ -264,29 +275,29 @@ final class CopilotBrain {
     // MARK: - Подсказка (drive)
 
     private func makeSuggestion() async throws -> String {
-        let persona = resource("persona.md")
+        let persona = personaText()
         let checklist = resource("checklist.json")
         let examples = resource("hint_examples.md")
         let prompt = """
-        Ты — копилот Юрия Солара на живом звонке. Юрий ВЕДЁТ разговор и краем глаза
+        Ты — копилот \(OwnerWording.genFull) на живом звонке. \(OwnerWording.nom) ВЕДЁТ разговор и краем глаза
         ловит твою подсказку. Нужна не вопрос-напоминалка, а готовый тактический ход:
         что сказать ПРЯМО СЕЙЧАС и как подать, чтобы продвинуть сделку.
 
         Верни ОДНУ подсказку по форме ниже ИЛИ ровно слово "skip", если момент не созрел.
 
-        КОНТЕКСТ ЗВОНКА (от Юрия): \(callContext.ifEmpty("не указан"))
+        КОНТЕКСТ ЗВОНКА (от \(OwnerWording.gen)): \(callContext.ifEmpty("не указан"))
 
-        ЗАМЕТКИ ЮРИЯ В ПРОЦЕССЕ (что он уже знает / решил — не противоречь):
+        ЗАМЕТКИ \(OwnerWording.genCaps) В ПРОЦЕССЕ (что он уже знает / решил — не противоречь):
         \(notesText)
 
-        ПЕРСОНА, СТИЛЬ И ПРИЁМЫ ЮРИЯ (формулируй его голосом; бери его обработку возражений и pricing-ходы):
+        ПЕРСОНА, СТИЛЬ И ПРИЁМЫ \(OwnerWording.genCaps) (формулируй его голосом; бери его обработку возражений и pricing-ходы):
         \(persona)
 
         ЧЕК-ЛИСТ ИДЕАЛЬНОГО ЗВОНКА (важное, что часто забывает спросить):
         \(checklist)
 
         ЭТАЛОННЫЕ ПОДСКАЗКИ — вот такой глубины и пользы ждут от тебя (копируй СТИЛЬ и СТРУКТУРУ, не содержание):
-        \(examples.ifEmpty("(файл примеров не найден — держи планку: готовая реплика голосом Юрия + одна строка рамки)"))
+        \(examples.ifEmpty("(файл примеров не найден — держи планку: готовая реплика голосом \(OwnerWording.gen) + одна строка рамки)"))
 
         ПРЕДЫДУЩИЕ ПОДСКАЗКИ (не повторять):
         \(prevSug)
@@ -295,7 +306,7 @@ final class CopilotBrain {
         \(transcriptTail)
 
         КОГДА ПОДСКАЗЫВАТЬ (приоритет сверху вниз):
-        1. Клиент возразил/засомневался (дорого / справлюсь ли / случай сложный / вдруг отвалишься) → готовая реплика снятия по приёмам Юрия из персоны.
+        1. Клиент возразил/засомневался (дорого / справлюсь ли / случай сложный / вдруг отвалишься) → готовая реплика снятия по приёмам \(OwnerWording.gen) из персоны.
         2. Клиент боится денег/стоимости → разверни в конкретику: из чего реально складывается, почему это копейки, якорь на одну сделку / ROI.
         3. Зашёл разговор о цене → фазовая подача (вход дёшево, окупается с первой продажи, дальше по факту) + якорь «студия взяла бы в разы дороже». Полную сумму не называй первой.
         4. Клиент описал боль/идею своими словами → свяжи его формулировку с твоим решением его же терминами («то, что ты называешь X — это и есть Y, мы это и строим»).
@@ -304,7 +315,7 @@ final class CopilotBrain {
         7. Если живого нет, но по фазе повис важный незаданный вопрос из чек-листа (бюджет/срок/ЛПР/критерий успеха) → подскажи его задать.
 
         ФОРМА ОТВЕТА:
-        - Начни с готовой реплики, которую Юрий может почти дословно произнести — в кавычках, его голосом.
+        - Начни с готовой реплики, которую \(OwnerWording.nom) может почти дословно произнести — в кавычках, его голосом.
         - Если нужно — добавь ОДНУ короткую строку рамки (как подать / чего избежать). Без неё, если реплика самодостаточна.
         - 1–6 строк, плотно, без воды. Без преамбулы, без markdown-заголовков, без объяснений что это подсказка.
         - Живой естественный русский. Никаких snake_case тегов из чек-листа (team_size, often_skipped, pain_discovery).
@@ -317,7 +328,7 @@ final class CopilotBrain {
             let visionPrompt = prompt + """
 
 
-            НА ЭКРАНЕ СЕЙЧАС: тебе приложен скриншот экрана Юрия (демо/код/сайт/таблица клиента). \
+            НА ЭКРАНЕ СЕЙЧАС: тебе приложен скриншот экрана \(OwnerWording.gen) (демо/код/сайт/таблица клиента). \
             Открой его и учитывай, что на нём — но только если это релевантно текущему моменту разговора. \
             Если на экране есть конкретика (цифры, поля, ошибки, цена) — опирайся на неё в подсказке.
             """
@@ -334,22 +345,22 @@ final class CopilotBrain {
 
     private func makeNote() async throws -> String {
         let listenDoc = resource("listen_mode.md")
-        let persona = resource("persona.md")
+        let persona = personaText()
         let prompt = """
-        Ты — копилот Юрия Солара. Он СЛУШАЕТ обучение/лекцию/вебинар, но может
+        Ты — копилот \(OwnerWording.genFull). Он СЛУШАЕТ обучение/лекцию/вебинар, но может
         активно вмешаться: задать вопрос в Q&A, кинуть реплику в чат. Не «болванчик в зале».
 
         Твоя задача — выдать ОДНУ строку: action / важный тезис / вопрос / реплика в чат / skip.
 
-        КОНТЕКСТ ЗВОНКА (от Юрия): \(callContext.ifEmpty("не указан"))
+        КОНТЕКСТ ЗВОНКА (от \(OwnerWording.gen)): \(callContext.ifEmpty("не указан"))
 
-        ЗАМЕТКИ ЮРИЯ В ПРОЦЕССЕ:
+        ЗАМЕТКИ \(OwnerWording.genCaps) В ПРОЦЕССЕ:
         \(notesText)
 
-        ПРОФИЛЬ ЮРИЯ И ПРАВИЛА LISTEN-MODE:
+        ПРОФИЛЬ \(OwnerWording.genCaps) И ПРАВИЛА LISTEN-MODE:
         \(listenDoc)
 
-        СТИЛЬ ЮРИЯ (для вопросов и реплик — пиши как он сам бы сказал):
+        СТИЛЬ \(OwnerWording.genCaps) (для вопросов и реплик — пиши как он сам бы сказал):
         \(persona)
 
         УЖЕ ВЫДАННЫЕ СТРОКИ (не дублировать):
@@ -361,8 +372,8 @@ final class CopilotBrain {
         Реши какой тип сейчас уместен (приоритет: 💡 > 💬 > 📌 > 🔔):
 
         1. **💡 Спроси** — если спикер ТОЛЬКО ЧТО открыл Q&A («вопросы есть?», «обсудим», пауза для вопросов), или сказал спорное/неполное и надо уточнить
-        2. **💬 В чат** — если идёт чат-обсуждение по теме где у Юрия экспертиза (AI/боты/виллы/продажи/контент) и есть момент вступить
-        3. **📌 Тебе / Календарь** — обязательное действие лично для Юрия или фиксация даты
+        2. **💬 В чат** — если идёт чат-обсуждение по теме где у \(OwnerWording.gen) экспертиза\(OwnerWording.expertise) и есть момент вступить
+        3. **📌 Тебе / Календарь** — обязательное действие лично для \(OwnerWording.gen) или фиксация даты
         4. **🔔 Важно** — полезный факт/цифра/имя в копилку
 
         Иначе — `skip`.
@@ -390,14 +401,14 @@ final class CopilotBrain {
     }
 
     private func summarizeDrive(_ full: String) async throws -> String {
-        let persona = resource("persona.md")
+        let persona = personaText()
         let checklist = resource("checklist.json")
         let prompt = """
-        Структурная сводка звонка для Юрия Солара.
+        Структурная сводка звонка для \(OwnerWording.genFull).
 
         КОНТЕКСТ: \(callContext.ifEmpty("не указан"))
 
-        ЗАМЕТКИ ЮРИЯ В ПРОЦЕССЕ:
+        ЗАМЕТКИ \(OwnerWording.genCaps) В ПРОЦЕССЕ:
         \(userNotes.map { "- \($0)" }.joined(separator: "\n").ifEmpty("пусто"))
 
         ПОЛНЫЙ ТРАНСКРИПТ (\(CopilotBrain.speakerHint)):
@@ -437,17 +448,17 @@ final class CopilotBrain {
     private func summarizeListen(_ full: String) async throws -> String {
         let listenDoc = resource("listen_mode.md")
         let prompt = """
-        Финальная сводка обучения/лекции/вебинара для Юрия Солара. Он СЛУШАЛ, не вёл.
+        Финальная сводка обучения/лекции/вебинара для \(OwnerWording.genFull). Он СЛУШАЛ, не вёл.
 
-        КОНТЕКСТ ОТ ЮРИЯ: \(callContext.ifEmpty("не указан"))
+        КОНТЕКСТ ОТ \(OwnerWording.genCaps): \(callContext.ifEmpty("не указан"))
 
-        ЗАМЕТКИ ЮРИЯ В ПРОЦЕССЕ:
+        ЗАМЕТКИ \(OwnerWording.genCaps) В ПРОЦЕССЕ:
         \(userNotes.map { "- \($0)" }.joined(separator: "\n").ifEmpty("пусто"))
 
         ACTION ITEMS И ВАЖНОЕ, ЧТО УЖЕ БЫЛО ВЫХВАЧЕНО В РЕАЛТАЙМЕ:
         \(suggestions.map { "- \($0)" }.joined(separator: "\n").ifEmpty("пусто"))
 
-        ПРОФИЛЬ ЮРИЯ И ПРАВИЛА LISTEN-MODE:
+        ПРОФИЛЬ \(OwnerWording.genCaps) И ПРАВИЛА LISTEN-MODE:
         \(listenDoc)
 
         ПОЛНЫЙ ТРАНСКРИПТ (\(CopilotBrain.speakerHint)):
@@ -468,7 +479,7 @@ final class CopilotBrain {
         [имена людей которые упоминались как полезные контакты / ответственные / спикеры. Если нет — пропусти]
 
         💡 Идеи для моего бизнеса:
-        [если из услышанного что-то применимо к Solar Property / 4bos / AI-агентам / автоматизации — 1-3 пункта. Если ничего — пропусти секцию]
+        [если из услышанного что-то применимо к \(OwnerWording.business) — 1-3 пункта. Если ничего — пропусти секцию]
 
         📚 Краткий конспект:
         [3-5 строк: основная тема и главные выводы]

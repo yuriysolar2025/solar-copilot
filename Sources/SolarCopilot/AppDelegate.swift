@@ -78,7 +78,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func handleGetURL(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
         guard let s = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
-              let c = URLComponents(string: s), c.host == "done" else { return }
+              let c = URLComponents(string: s) else { return }
+        if c.host == "settings" { openSettings(); return }     // solarcopilot://settings — открыть окно настроек
+        guard c.host == "done" else { return }
         var q: [String: String] = [:]
         for item in c.queryItems ?? [] { q[item.name] = item.value ?? "" }
         DoneToast.shared.show(title: q["title"] ?? "", body: q["body"] ?? "", app: q["app"])
@@ -772,11 +774,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         doneItem.target = self
         menu.addItem(doneItem)
         if doneOn {
-            let soundOn = UserDefaults.standard.object(forKey: "claudeDoneSound") as? Bool ?? true
-            let soundItem = NSMenuItem(title: soundOn ? "      ⮑ Звук ✓" : "      ⮑ Звук — выкл",
-                                       action: #selector(toggleClaudeDoneSound), keyEquivalent: "")
-            soundItem.target = self
-            menu.addItem(soundItem)
+            DoneToast.shared.onChange = { [weak self] in self?.rebuildMenu() }
+            menu.addItem(DoneToast.shared.soundMenuItem())
             let hookItem = NSMenuItem(title: claudeDoneHookInstalled ? "      ⮑ Подключено к Claude Code ✓" : "      ⮑ Подключить к Claude Code…",
                                       action: #selector(connectClaudeDone), keyEquivalent: "")
             hookItem.target = self

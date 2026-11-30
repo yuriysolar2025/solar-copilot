@@ -13,6 +13,7 @@ final class SettingsWindowController {
     private var providerPopup: NSPopUpButton?
     private var assistantCheck: NSButton?
     private var sendCheck: NSButton?
+    private var profileView: NSTextView?
 
     func show() {
         if window == nil { build() }
@@ -23,7 +24,7 @@ final class SettingsWindowController {
     }
 
     private func build() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 470, height: 400),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 470, height: 590),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "\(L.appName) — Настройки"
         w.isReleasedWhenClosed = false
@@ -36,47 +37,69 @@ final class SettingsWindowController {
             v.addSubview(l)
         }
 
-        label("Папка записей:", 348)
-        let pf = NSTextField(frame: NSRect(x: 176, y: 346, width: 190, height: 24))
+        label("Папка записей:", 538)
+        let pf = NSTextField(frame: NSRect(x: 176, y: 536, width: 190, height: 24))
         pf.isEditable = false
         pf.lineBreakMode = .byTruncatingMiddle
         v.addSubview(pf); pathField = pf
-        let choose = NSButton(frame: NSRect(x: 372, y: 344, width: 82, height: 28))
+        let choose = NSButton(frame: NSRect(x: 372, y: 534, width: 82, height: 28))
         choose.title = "Выбрать…"; choose.bezelStyle = .rounded
         choose.target = self; choose.action = #selector(chooseFolder)
         v.addSubview(choose)
 
-        label("AI движок:", 308)
-        let provider = NSPopUpButton(frame: NSRect(x: 176, y: 304, width: 278, height: 30))
+        label("AI движок:", 498)
+        let provider = NSPopUpButton(frame: NSRect(x: 176, y: 494, width: 278, height: 30))
         provider.addItems(withTitles: [LLMProviderMode.auto.title, LLMProviderMode.claude.title, LLMProviderMode.codex.title])
         v.addSubview(provider); providerPopup = provider
 
-        label("Whisper URL:", 268)
-        let wf = NSTextField(frame: NSRect(x: 176, y: 266, width: 278, height: 24))
+        label("Whisper URL:", 458)
+        let wf = NSTextField(frame: NSRect(x: 176, y: 456, width: 278, height: 24))
         v.addSubview(wf); whisperField = wf
 
-        label("Длина чанка (сек):", 228)
-        let cf = NSTextField(frame: NSRect(x: 176, y: 226, width: 80, height: 24))
+        label("Длина чанка (сек):", 418)
+        let cf = NSTextField(frame: NSRect(x: 176, y: 416, width: 80, height: 24))
         v.addSubview(cf); chunkField = cf
 
-        label("Язык (ru/en):", 188)
-        let lf = NSTextField(frame: NSRect(x: 176, y: 186, width: 80, height: 24))
+        label("Язык (ru/en):", 378)
+        let lf = NSTextField(frame: NSRect(x: 176, y: 376, width: 80, height: 24))
         v.addSubview(lf); langField = lf
 
-        label("Интервал подсказок (сек):", 148)
-        let intf = NSTextField(frame: NSRect(x: 176, y: 146, width: 80, height: 24))
+        label("Интервал подсказок (сек):", 338)
+        let intf = NSTextField(frame: NSRect(x: 176, y: 336, width: 80, height: 24))
         v.addSubview(intf); intervalField = intf
 
         let chk = NSButton(checkboxWithTitle: "Подсказки ассистента (Opus/Sonnet) + сводка на «Стоп»",
                            target: self, action: nil)
-        chk.frame = NSRect(x: 176, y: 110, width: 290, height: 22)
+        chk.frame = NSRect(x: 176, y: 300, width: 290, height: 22)
         v.addSubview(chk); assistantCheck = chk
 
         let sc = NSButton(checkboxWithTitle: "Отправлять записи в ассистента (Telegram)",
                           target: self, action: nil)
-        sc.frame = NSRect(x: 176, y: 82, width: 290, height: 22)
+        sc.frame = NSRect(x: 176, y: 272, width: 290, height: 22)
         sc.isHidden = AppConfig.load().publicMode   // маршрут в Telegram есть только у владельца
         v.addSubview(sc); sendCheck = sc
+
+        // Поле «О себе» (0.6.1): чем человек занимается и в чём помогать на созвонах — идёт в подсказки и сводку.
+        let pl = NSTextField(labelWithString: "О себе: чем вы занимаетесь и в чём помогать на созвонах")
+        pl.frame = NSRect(x: 16, y: 240, width: 438, height: 18)
+        pl.font = .systemFont(ofSize: 13, weight: .medium)
+        v.addSubview(pl)
+        let ph = NSTextField(wrappingLabelWithString: "Например: «Продаю настройку рекламы малому бизнесу. Помогай отвечать на “дорого”». По этому тексту копилот подбирает реплики и сводку.")
+        ph.frame = NSRect(x: 16, y: 206, width: 438, height: 32)
+        ph.font = .systemFont(ofSize: 11)
+        ph.textColor = .secondaryLabelColor
+        v.addSubview(ph)
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 64, width: 438, height: 136))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 136))
+        tv.isRichText = false
+        tv.font = .systemFont(ofSize: 13)
+        tv.isVerticallyResizable = true
+        tv.autoresizingMask = [.width]
+        tv.textContainerInset = NSSize(width: 4, height: 6)
+        scroll.documentView = tv
+        v.addSubview(scroll); profileView = tv
 
         let save = NSButton(frame: NSRect(x: 350, y: 18, width: 104, height: 32))
         save.title = "Сохранить"; save.bezelStyle = .rounded; save.keyEquivalent = "\r"
@@ -107,6 +130,7 @@ final class SettingsWindowController {
         providerPopup?.selectItem(at: providerIndex)
         assistantCheck?.state = c.assistantEnabled ? .on : .off
         sendCheck?.state = c.sendToAssistant ? .on : .off
+        profileView?.string = UserDefaults.standard.string(forKey: "ownerProfile") ?? ""
     }
 
     @objc private func chooseFolder() {
@@ -137,6 +161,7 @@ final class SettingsWindowController {
         d.set(provider.rawValue, forKey: "llmProviderMode")
         d.set(assistantCheck?.state == .on, forKey: "assistantEnabled")
         d.set(sendCheck?.state == .on, forKey: "sendToAssistant")
+        d.set((profileView?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines), forKey: "ownerProfile")
         closeWin()
     }
 
