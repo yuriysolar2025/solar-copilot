@@ -198,7 +198,7 @@ final class DictationController {
             self.runPipeline(url) { text in
                 self.mode = .idle
                 Self.logf("pipeline result: \(text == nil ? "nil" : "\"\(text!.prefix(60))\" (\(text!.count) chars)")")
-                if let text = text, !text.isEmpty { self.paste(text) }
+                if let text = text, !Self.isBlankResult(text) { self.paste(text) }
             }
         }
     }
@@ -207,6 +207,21 @@ final class DictationController {
     /// используем его. У друга его НЕТ → встроенный путь: тот же whisper-server :8127,
     /// что и копилот (через `WhisperServerProvider`) + фильтр галлюцинаций. Так диктовка
     /// работает у друга без внешнего скрипта.
+    /// Пустая запись: распознаватель вместо тишины отдаёт служебное слово («empty», [BLANK_AUDIO], «тишина»…)
+    /// или типовую выдумку на тишине. Такое не вставляем вообще (30.11.2026).
+    static func isBlankResult(_ text: String) -> Bool {
+        let core = text.lowercased().unicodeScalars
+            .filter { CharacterSet.letters.contains($0) || $0 == " " || $0 == "_" }
+            .map(String.init).joined()
+            .replacingOccurrences(of: "_", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        if core.isEmpty { return true }
+        let blanks: Set<String> = ["empty", "blank audio", "blank", "silence", "no speech", "no audio", "inaudible",
+                                   "тишина", "пусто", "пустое сообщение", "музыка", "music"]
+        if blanks.contains(core) { return true }
+        return TextFilter.isHallucination(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     private func runPipeline(_ wav: URL, _ done: @escaping (String?) -> Void) {
         if FileManager.default.isExecutableFile(atPath: cfg.dictatePipelinePath) {
             runExternalPipeline(wav, done)

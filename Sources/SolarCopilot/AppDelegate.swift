@@ -323,8 +323,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusIcon() {
         guard let statusItem else { return }
-        if recording { statusItem.button?.title = memoActive ? "🔴🎙" : "🔴" }
-        else { statusItem.button?.title = memoActive ? "🎙●" : "🎙" }
+        // Значок в строке меню — иконка приложения (солнце в наушниках); состояние дописывается рядом.
+        if statusItem.button?.image == nil,
+           let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),   // прямо из программы: системный кэш значков может отдавать старый
+           let icon = NSImage(contentsOf: url) {
+            icon.size = NSSize(width: 20, height: 20)
+            statusItem.button?.image = icon
+            statusItem.button?.imagePosition = .imageLeading
+        }
+        if recording { statusItem.button?.title = memoActive ? " 🔴🎙" : " 🔴" }
+        else { statusItem.button?.title = memoActive ? " 🎙" : "" }
     }
 
     // MARK: - Готовность копилота (мастер первого запуска / диагностика зависимостей)
@@ -689,6 +697,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func rebuildMenu() {
         guard let statusItem else { return }
         let menu = NSMenu()
+        // Редкие пункты уходят в подменю «Ещё», наверху остаётся ежедневное (30.11.2026).
+        let more = NSMenu()
+        func addMore(_ item: NSMenuItem) {
+            item.title = item.title.replacingOccurrences(of: "      ⮑ ", with: "")
+            more.addItem(item)
+        }
         let toggle = NSMenuItem(title: recording ? L.stop : L.start,
                                 action: #selector(toggleRecording), keyEquivalent: "")
         toggle.target = self
@@ -702,11 +716,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   action: #selector(toggleCallAuto), keyEquivalent: "")
         callItem.target = self
         callItem.isEnabled = CallAutoDetector.supported
-        menu.addItem(callItem)
+        addMore(callItem)
 
         let hist = NSMenuItem(title: L.history, action: nil, keyEquivalent: "")
         hist.submenu = historyMenu()
-        menu.addItem(hist)
+        addMore(hist)
 
         menu.addItem(.separator())
 
@@ -738,26 +752,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Автомат раскладки (Phase 2) — подпункт, виден когда раскладка включена.
         if layoutOn {
             let autoOn = AppConfig.load().layoutAutoEnabled
-            let autoItem = NSMenuItem(title: autoOn ? "      ⮑ Автомат: вкл ✓" : "      ⮑ Автомат: выкл (исправлять на лету)",
+            let autoItem = NSMenuItem(title: autoOn ? "Автозамена раскладки: вкл ✓" : "Автозамена раскладки: выкл",
                                       action: #selector(toggleLayoutAuto), keyEquivalent: "")
             autoItem.target = self
-            menu.addItem(autoItem)
+            addMore(autoItem)
         }
 
         // Плашка «Claude закончил» (0.6.0): само уведомление, отдельно звук, подключение к Claude Code.
         let doneOn = UserDefaults.standard.object(forKey: "claudeDoneEnabled") as? Bool ?? true
-        let doneItem = NSMenuItem(title: doneOn ? "🔔 Claude закончил: уведомление ✓" : "🔔 Claude закончил: уведомление — выкл",
+        let doneItem = NSMenuItem(title: doneOn ? "🔔 Уведомления Claude ✓" : "🔔 Уведомления Claude — выкл",
                                   action: #selector(toggleClaudeDone), keyEquivalent: "")
         doneItem.target = self
         menu.addItem(doneItem)
         if doneOn {
             DoneToast.shared.onChange = { [weak self] in self?.rebuildMenu() }
-            menu.addItem(DoneToast.shared.soundMenuItem())
-            menu.addItem(DoneToast.shared.askMenuItem())
+            addMore(DoneToast.shared.soundMenuItem())
+            addMore(DoneToast.shared.askMenuItem())
             let hookItem = NSMenuItem(title: claudeDoneHookInstalled ? "      ⮑ Подключено к Claude Code ✓" : "      ⮑ Подключить к Claude Code…",
                                       action: #selector(connectClaudeDone), keyEquivalent: "")
             hookItem.target = self
-            menu.addItem(hookItem)
+            addMore(hookItem)
         }
 
         menu.addItem(.separator())
@@ -770,7 +784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let visionItem = NSMenuItem(title: visionOn ? "👁 Видеть экран по ходу ✓" : "👁 Видеть экран по ходу — выкл",
                                     action: #selector(toggleScreenVision), keyEquivalent: "")
         visionItem.target = self
-        menu.addItem(visionItem)
+        addMore(visionItem)
 
         if !publicMode {   // шлёт журнал экрана на сервер владельца; у других пользователей нет смысла
             let awarenessOn = AppConfig.load().awarenessEnabled
@@ -784,22 +798,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let islandItem = NSMenuItem(title: islandOn ? "🏝 Solar Island ✓" : "🏝 Solar Island — выкл",
                                     action: #selector(toggleSolarIsland), keyEquivalent: "")
         islandItem.target = self
-        menu.addItem(islandItem)
+        addMore(islandItem)
         if islandOn {
             let quietOn = UserDefaults.standard.object(forKey: "solarIslandQuietMode") as? Bool ?? false
             let quietItem = NSMenuItem(title: quietOn ? "      ⮑ Тихий режим ✓" : "      ⮑ Тихий режим — выкл",
                                        action: #selector(toggleSolarIslandQuietMode), keyEquivalent: "")
             quietItem.target = self
-            menu.addItem(quietItem)
+            addMore(quietItem)
         }
 
         let screenAccessItem = NSMenuItem(title: "👁 Доступ к записи экрана…", action: #selector(requestScreenAccess), keyEquivalent: "")
         screenAccessItem.target = self
-        menu.addItem(screenAccessItem)
+        addMore(screenAccessItem)
 
         let readyItem = NSMenuItem(title: "⚙ Готовность копилота…", action: #selector(checkReadiness), keyEquivalent: "")
         readyItem.target = self
-        menu.addItem(readyItem)
+        addMore(readyItem)
+
+        let moreItem = NSMenuItem(title: "Ещё", action: nil, keyEquivalent: "")
+        moreItem.submenu = more
+        menu.addItem(moreItem)
 
         let prefs = NSMenuItem(title: "Настройки…", action: #selector(openSettings), keyEquivalent: ",")
         prefs.target = self
@@ -807,7 +825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let openDir = NSMenuItem(title: L.openFolder, action: #selector(openRecordingsFolder), keyEquivalent: "")
         openDir.target = self
-        menu.addItem(openDir)
+        addMore(openDir)
 
         menu.addItem(.separator())
 
