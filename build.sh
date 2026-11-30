@@ -13,14 +13,17 @@ MODE="${1:-install}"
 # Silicon). Для Intel-друга: поставить полный Xcode и пересобрать, либо отдать native arm64
 # (Apple Silicon-друзьям достаточно).
 ARCHFLAGS="--arch arm64 --arch x86_64"
+# Пути сборки не должны попадать в программу (в них имя учётной записи и папка автора):
+# подменяем префикс путей и после сборки срезаем отладочные таблицы.
+MAPFLAGS=(-Xswiftc -file-prefix-map -Xswiftc "$(pwd)=." -Xswiftc -debug-prefix-map -Xswiftc "$(pwd)=." -Xswiftc -gnone)
 echo "→ swift build -c release $ARCHFLAGS (universal)"
-if swift build -c release $ARCHFLAGS 2>/dev/null; then
-  BIN="$(swift build -c release $ARCHFLAGS --show-bin-path)/SolarCopilot"
+if swift build -c release $ARCHFLAGS "${MAPFLAGS[@]}" 2>/dev/null; then
+  BIN="$(swift build -c release $ARCHFLAGS "${MAPFLAGS[@]}" --show-bin-path)/SolarCopilot"
   echo "✓ universal arm64+x86_64"
 else
   echo "⚠️ universal не собрался — нативная арка"
-  swift build -c release
-  BIN="$(swift build -c release --show-bin-path)/SolarCopilot"
+  swift build -c release "${MAPFLAGS[@]}"
+  BIN="$(swift build -c release "${MAPFLAGS[@]}" --show-bin-path)/SolarCopilot"
 fi
 
 APP="SolarCopilot.app"
@@ -28,6 +31,8 @@ APP="SolarCopilot.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/SolarCopilot"
+strip -S -x "$APP/Contents/MacOS/SolarCopilot" 2>/dev/null || true   # без отладочных таблиц и путей объектных файлов
+if LC_ALL=C grep -a -q "/Users/" "$APP/Contents/MacOS/SolarCopilot"; then echo "✗ в программе остались пути /Users/… — релиз не собираю"; [ "$MODE" = "--release-zip" ] && exit 1; fi
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # Дефолтные шаблоны копилота (persona/checklist/listen_mode/hint_examples) — чтобы
