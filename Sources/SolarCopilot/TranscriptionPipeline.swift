@@ -41,9 +41,9 @@ actor TranscriptionPipeline {
     }
 
     @discardableResult
-    func enqueue(_ wav: Data) -> Int {
-        let sequence = nextSequence
-        nextSequence += 1
+    func enqueue(_ wav: Data, sequence explicit: Int? = nil) -> Int {
+        let sequence = explicit ?? nextSequence
+        nextSequence = max(nextSequence, sequence) + 1
         guard pending.count < maxPending else {
             AudioRecorder.log("STT chunk=\(sequence) dropped from live queue: pending=\(pending.count), final audio remains source for recovery")
             Task { @MainActor in

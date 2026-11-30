@@ -186,8 +186,11 @@ final class DictationController {
         guard let c = clip else { mode = .idle; return }
         clip = nil
         mode = .stopping
-        playSound("Blow")
         onRecording?(false)              // глаз компаньона → обычный (или таймер звонка, если идёт)
+        // 26.11.2026: звук «Blow» — только ПОСЛЕ остановки движка (c.stop останавливает его синхронно).
+        // Раньше звук стартовал за ~15 мс до engine.stop: CoreAudio одновременно поднимал вывод и
+        // разбирал агрегат движка → падение EXC_BAD_ACCESS в HALC_ProxyIOContext::IOWorkLoop (macOS 27 beta).
+        defer { playSound("Blow") }
         c.stop { [weak self] url in
             guard let self = self else { return }
             guard let url = url else { self.mode = .idle; Self.logf("stop: wav пуст/коротко → пропуск"); return }

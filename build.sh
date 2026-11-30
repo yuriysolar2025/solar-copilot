@@ -34,6 +34,8 @@ cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # у друга подсказки работали без личных файлов Юрия. Пользователь может переопределить
 # своими в Application Support → SolarCopilot.
 cp -R Resources/copilot-templates "$APP/Contents/Resources/" 2>/dev/null || true
+# хук и установщик уведомления «Claude закончил» (меню «Подключить к Claude Code»)
+cp -R Resources/claude-done "$APP/Contents/Resources/" 2>/dev/null || true
 
 # iCloud вешает расширенные атрибуты (Finder info / resource forks) на файлы в
 # облачной папке И ВОЗВРАЩАЕТ их между `xattr -cr` и `codesign` (фоновый sync) →

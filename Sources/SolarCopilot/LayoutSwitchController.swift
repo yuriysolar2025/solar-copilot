@@ -27,6 +27,10 @@ final class LayoutSwitchController {
     // ── Автомат (Phase 2): накопление текущего слова для авто-детекта раскладки ──
     private var wordBuffer = ""
     private var autoBusy = false   // глушит собственные синтетические backspace/type
+    // ── Быстрый ручной путь (30.11.2026): что напечатано с последнего пробела/клика ──
+    private var typedToken = ""
+    private var typedStale = false  // стёрли больше, чем помним → экрану не верим до пробела/клика
+    private var appObserver: NSObjectProtocol?
     /// Приложения, где автомат вреден (терминалы/IDE — там команды, пароли, код).
     private static let appBlacklist = [
         "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable",
@@ -50,6 +54,9 @@ final class LayoutSwitchController {
         // flagsChanged (модификаторы) + keyDown (засечь другую клавишу при зажатом Option).
         let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
                  | CGEventMask(1 << CGEventType.keyDown.rawValue)
+                 | CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
+                 | CGEventMask(1 << CGEventType.rightMouseDown.rawValue)
+                 | CGEventMask(1 << CGEventType.otherMouseDown.rawValue)
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             if let refcon = refcon {
                 let me = Unmanaged<LayoutSwitchController>.fromOpaque(refcon).takeUnretainedValue()
@@ -70,12 +77,18 @@ final class LayoutSwitchController {
         runLoopSource = src
         CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
+        // Сменилось приложение → напечатанное слово осталось в другом окне, память сбрасываем.
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.typedToken = ""; self?.typedStale = false; self?.wordBuffer = "" }
+        }
         return true
     }
 
     func stop() {
         if let src = runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
         if let t = tap { CGEvent.tapEnable(tap: t, enable: false) }
+        if let o = appObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); appObserver = nil }
         runLoopSource = nil
         tap = nil
         optionHeld = false
@@ -89,11 +102,20 @@ final class LayoutSwitchController {
         // Во время конвертации игнорируем собственные синтетические события.
         if switcher.isBusy { return }
 
+        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            // клик = курсор переехал: начинаем слово с чистого листа
+            typedToken = ""; typedStale = false; wordBuffer = ""
+            return
+        }
+
         let keycode = event.getIntegerValueField(.keyboardEventKeycode)
 
         if type == .keyDown {
             if optionHeld { otherKeyWhileOption = true }   // Option+что-то = не триггер
-            if cfg.layoutAutoEnabled, !autoBusy { feedAuto(event) }
+            if !autoBusy {
+                trackTyped(event)
+                if cfg.layoutAutoEnabled { feedAuto(event) }
+            }
             return
         }
 
@@ -110,9 +132,58 @@ final class LayoutSwitchController {
             let dur = CACurrentMediaTime() - optionDownAt
             if !otherKeyWhileOption && dur < tapThreshold {
                 LayoutSwitcher.logf("trigger: чистый тап левого Option (\(String(format: "%.2f", dur))с)")
-                switcher.fixSelectionOrLastWord()
+                // Порядок: 1) поле читается напрямую — мгновенно и точно; 2) помним напечатанное — мгновенно;
+                // 3) старый путь через выделение и буфер обмена.
+                if switcher.fixViaAccessibility() {
+                    typedToken = ""; typedStale = true; wordBuffer = ""
+                } else if !fastFixTyped() {
+                    typedToken = ""; typedStale = true; wordBuffer = ""
+                    switcher.fixSelectionOrLastWord()
+                }
             }
         }
+    }
+
+    // MARK: - Быстрый ручной путь: помним напечатанное слово
+
+    /// Ведёт `typedToken` — символы, напечатанные подряд с последнего пробела, клика или перехода.
+    private func trackTyped(_ event: CGEvent) {
+        let keycode = event.getIntegerValueField(.keyboardEventKeycode)
+        let flags = event.flags
+        if flags.contains(.maskCommand) || flags.contains(.maskControl) { typedToken = ""; typedStale = false; return }
+        if Self.resetKeys.contains(keycode) { typedToken = ""; typedStale = false; return }
+        if keycode == 51 {                                   // backspace
+            if typedToken.isEmpty { typedStale = true } else { typedToken.removeLast() }
+            return
+        }
+        var length = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        event.keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
+        guard length > 0 else { return }
+        for ch in String(utf16CodeUnits: chars, count: length) {
+            if ch == " " || ch.isNewline || ch == "\t" {
+                typedToken = ""; typedStale = false          // новое слово начнётся с чистого листа
+            } else if ch.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F && !(0xF700...0xF8FF).contains($0.value) }) {
+                typedToken.append(ch)
+                if typedToken.count > 60 { typedToken = ""; typedStale = true }
+            }
+        }
+    }
+
+    /// Заменить только что напечатанное слово без буфера обмена: стереть и впечатать в другой раскладке.
+    private func fastFixTyped() -> Bool {
+        guard !typedStale, !typedToken.isEmpty, !IsSecureEventInputEnabled() else { return false }
+        let (converted, toRussian) = LayoutSwitcher.convert(typedToken)
+        guard converted != typedToken else { return false }
+        autoBusy = true
+        LayoutSwitcher.logf("fix(быстро): \"\(typedToken)\" → \"\(converted)\" (→\(toRussian ? "RU" : "EN"))")
+        sendBackspaces(typedToken.count)
+        LayoutSwitcher.selectLayout(russian: toRussian)
+        typeText(converted)
+        typedToken = converted
+        wordBuffer = converted
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.autoBusy = false }
+        return true
     }
 
     // MARK: - Автомат раскладки (Phase 2)
@@ -137,6 +208,11 @@ final class LayoutSwitchController {
         if ch.isLetter {
             wordBuffer.append(ch)
             if wordBuffer.count > 40 { wordBuffer = "" }   // слишком длинно — не слово
+        } else if AutoLayoutEngine.layoutPunct.contains(ch), wordBuffer.count < 40,
+                  !wordBuffer.unicodeScalars.contains(where: { $0.value >= 0x0400 && $0.value <= 0x04FF }) {
+            // На латинской раскладке знак может быть русской буквой (. = ю, , = б, ; = ж…):
+            // слово не рвём, решаем на пробеле целиком (30.11.2026).
+            wordBuffer.append(ch)
         } else {
             let word = wordBuffer
             wordBuffer = ""
@@ -150,12 +226,14 @@ final class LayoutSwitchController {
     private func maybeAutoReplace(_ word: String, separator: String) {
         if IsSecureEventInputEnabled() { return }        // поле пароля
         if isBlacklistedApp() { return }                 // терминал/IDE
-        if let (converted, toRussian) = AutoLayoutEngine.analyze(word) {
+        if let (converted, toRussian) = AutoLayoutEngine.analyzeToken(word) {
             autoBusy = true
             LayoutSwitcher.logf("auto: \"\(word)\" → \"\(converted)\" (\(toRussian ? "RU" : "EN"))")
             sendBackspaces(word.count + separator.count)     // стереть слово + разделитель
             LayoutSwitcher.selectLayout(russian: toRussian)  // переключить системную раскладку
             typeText(converted + separator)                  // впечатать правильное + разделитель
+            // на экране теперь исправленное слово: быстрый ручной путь должен знать об этом
+            if separator == " " { typedToken = ""; typedStale = false } else { typedToken = converted + separator }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.autoBusy = false }
             return
         }

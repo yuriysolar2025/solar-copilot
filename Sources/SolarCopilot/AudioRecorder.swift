@@ -26,6 +26,10 @@ final class AudioRecorder {
     private let chunkSamples: Int
     private let chunkSeconds: Double
     private let provider: TranscriptionProvider
+    /// Deepgram-поток (основной движок звонков). nil = только whisper-куски, как раньше.
+    private let liveSTT: DeepgramLiveSession?
+    private var chunkCounter = 0             // под lock
+    private var chunkStartSample = 0         // под lock
     private let sessionDir: URL              // финальный архив (может быть в iCloud)
     private let workWavURL: URL              // рабочий wav — ВСЕГДА локально (/tmp)
     private let inputDevicePrefs: [String]   // Phase 4: RecordCall = обе стороны звонка
@@ -42,6 +46,8 @@ final class AudioRecorder {
     private var restarting = false
 
     var onTranscript: ((Int, String) -> Void)?
+    /// Живое обновление ещё не закрытого куска (Deepgram): только окно/live.txt, не подсказки.
+    var onPartialTranscript: ((Int, String) -> Void)?
     /// Фатальная ошибка захвата/файла: запись действительно не может продолжаться.
     var onError: ((String) -> Void)?
     /// Мягкая ошибка распознавания: локальная аудиозапись НЕ останавливается.
@@ -65,7 +71,7 @@ final class AudioRecorder {
         onError: { [weak self] sequence, message in
             guard let self = self else { return }
             Self.log("STT chunk=\(sequence) unavailable after retries: \(message)")
-            self.onTranscriptionError?(sequence, "Whisper: \(message)")
+            self.onTranscriptionError?(sequence, "Распознавание: \(message)")
         },
         onRecovered: { [weak self] in
             self?.onTranscriptionRecovered?()
@@ -73,16 +79,31 @@ final class AudioRecorder {
     )
 
     init(chunkSeconds: Double, provider: TranscriptionProvider, sessionDir: URL,
-         inputDevicePrefs: [String] = []) {
+         inputDevicePrefs: [String] = [], liveSTT: DeepgramLiveSession? = nil) {
         self.chunkSeconds = chunkSeconds
         self.chunkSamples = max(1, Int(chunkSeconds * 16000))
         self.provider = provider
+        self.liveSTT = liveSTT
         self.sessionDir = sessionDir
         self.inputDevicePrefs = inputDevicePrefs
         let work = FileManager.default.temporaryDirectory
             .appendingPathComponent("SolarCopilot", isDirectory: true)
         try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         self.workWavURL = work.appendingPathComponent(sessionDir.lastPathComponent + ".wav")
+        if let live = liveSTT {
+            live.onPartial = { [weak self] seq, text in self?.onPartialTranscript?(seq, text) }
+            live.onCommit = { [weak self] seq, text in
+                guard let self = self else { return }
+                if !text.isEmpty { self.onTranscript?(seq, text) }
+                self.onTranscriptionRecovered?()
+            }
+            live.onFallback = { [weak self] seq, wav in
+                guard let self = self else { return }
+                let pipeline = self.transcriptionPipeline
+                Task { await pipeline.enqueue(wav, sequence: seq) }
+            }
+            live.onNotice = { [weak self] msg in self?.onNotice?(msg) }
+        }
     }
 
     // MARK: - Лог (файл — апп не пишет в unified log, при отвале были слепы)
@@ -200,6 +221,8 @@ final class AudioRecorder {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         flush(final: true)
+        // Deepgram: дождаться финала последнего куска (до 6 с), недоделанное — в whisper.
+        liveSTT?.finish { Self.log("DG finish done") }
         // writer/onSaved/пути захватываем СТРОГО (не через self) — иначе при немедленном
         // освобождении recorder в AppDelegate финализация/конвертация не выполнится.
         let writer = fileWriter
@@ -349,7 +372,10 @@ final class AudioRecorder {
         let writer = fileWriter
         ioQueue.async { writer?.append(samples) }
 
-        // (2) накопление для whisper + счётчик буферов для watchdog
+        // (2) поток в Deepgram (до нарезки — порядок feed→registerChunk важен)
+        liveSTT?.feed(samples)
+
+        // (3) накопление кусков + счётчик буферов для watchdog
         lock.lock()
         bufferTotal += 1
         sampleBuffer.append(contentsOf: samples)
@@ -365,11 +391,29 @@ final class AudioRecorder {
         }
         let chunk = sampleBuffer
         sampleBuffer.removeAll(keepingCapacity: true)
+        chunkCounter += 1
+        let seq = chunkCounter
+        let start = chunkStartSample
+        chunkStartSample += chunk.count
         lock.unlock()
 
         let wav = AudioRecorder.wavData(samples: chunk, sampleRate: 16000)
-        let pipeline = transcriptionPipeline
-        Task { await pipeline.enqueue(wav) }
+        if let live = liveSTT {
+            live.registerChunk(seq: seq, wav: wav, start: start, end: start + chunk.count,
+                               silent: AudioRecorder.isSilent(chunk))
+        } else {
+            let pipeline = transcriptionPipeline
+            Task { await pipeline.enqueue(wav, sequence: seq) }
+        }
+    }
+
+    /// Кусок без речи: громкость (RMS) ниже ~−50 дБFS. На цифровой тишине (закрытая
+    /// крышка, выключенный mic) Deepgram финал не присылает — не ждём 15 с впустую.
+    static func isSilent(_ samples: [Int16]) -> Bool {
+        guard !samples.isEmpty else { return true }
+        var sum: Double = 0
+        for v in samples { let d = Double(v); sum += d * d }
+        return (sum / Double(samples.count)).squareRoot() < 100
     }
 
     /// Конвертация WAV → M4A (AAC) встроенным macOS `afconvert`.

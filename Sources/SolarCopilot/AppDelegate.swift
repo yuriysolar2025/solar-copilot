@@ -67,6 +67,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.object(forKey: "callAutoRecordEnabled") as? Bool ?? true
     }
 
+    // Ссылки solarcopilot://… (0.6.0): solarcopilot://done?title=…&body=…&app=… — плашка «Claude закончил».
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Сообщаем системе, что ссылки solarcopilot:// наши, где бы приложение ни лежало.
+        LSRegisterURL(Bundle.main.bundleURL as CFURL, true)
+        NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleGetURL(_:withReply:)),
+                                                     forEventClass: AEEventClass(kInternetEventClass),
+                                                     andEventID: AEEventID(kAEGetURL))
+    }
+
+    @objc func handleGetURL(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
+        guard let s = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
+              let c = URLComponents(string: s), c.host == "done" else { return }
+        var q: [String: String] = [:]
+        for item in c.queryItems ?? [] { q[item.name] = item.value ?? "" }
+        DoneToast.shared.show(title: q["title"] ?? "", body: q["body"] ?? "", app: q["app"])
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = ProcessInfo.processInfo.arguments
         stressMode = args.contains("--stress-record")
@@ -156,6 +173,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Вкл/выкл автомат раскладки (Phase 2). Пересоздаёт контроллер, чтобы он
     /// перечитал флаг из конфига. По умолчанию выкл (opt-in — может ложно срабатывать).
+    @objc private func toggleClaudeDone() {
+        let d = UserDefaults.standard
+        d.set(!(d.object(forKey: "claudeDoneEnabled") as? Bool ?? true), forKey: "claudeDoneEnabled")
+        rebuildMenu()
+    }
+
+    @objc private func toggleClaudeDoneSound() {
+        let d = UserDefaults.standard
+        d.set(!(d.object(forKey: "claudeDoneSound") as? Bool ?? true), forKey: "claudeDoneSound")
+        rebuildMenu()
+    }
+
+    /// Хук уже прописан в настройках Claude Code?
+    private var claudeDoneHookInstalled: Bool {
+        let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json")
+        guard let s = try? String(contentsOf: f, encoding: .utf8) else { return false }
+        return s.contains("notify-done.sh")
+    }
+
+    /// Ставит Stop-хук Claude Code из ресурсов приложения (claude-done/install.sh) и показывает итог.
+    @objc private func connectClaudeDone() {
+        let alert = NSAlert()
+        guard let script = Bundle.main.resourceURL?.appendingPathComponent("claude-done/install.sh"),
+              FileManager.default.fileExists(atPath: script.path) else {
+            alert.messageText = "Не нашёл установщик внутри приложения"
+            alert.informativeText = "Переустановите Solar Copilot из свежего архива."
+            alert.runModal(); return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = [script.path]
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+        do { try p.run(); p.waitUntilExit() } catch {
+            alert.messageText = "Не получилось подключить"; alert.informativeText = error.localizedDescription
+            alert.runModal(); return
+        }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if p.terminationStatus == 0 {
+            alert.messageText = "Уведомление «Claude закончил» подключено"
+            alert.informativeText = "Откройте новую сессию Claude Code: после каждого ответа в правом верхнем углу появится плашка. Выключить её или звук можно в этом же меню."
+        } else {
+            alert.messageText = "Не получилось подключить"
+            alert.informativeText = out.isEmpty ? "Установщик завершился с ошибкой." : out
+        }
+        alert.runModal()
+        rebuildMenu()
+    }
+
     @objc private func toggleLayoutAuto() {
         let d = UserDefaults.standard
         let now = AppConfig.load().layoutAutoEnabled
@@ -699,6 +765,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(autoItem)
         }
 
+        // Плашка «Claude закончил» (0.6.0): само уведомление, отдельно звук, подключение к Claude Code.
+        let doneOn = UserDefaults.standard.object(forKey: "claudeDoneEnabled") as? Bool ?? true
+        let doneItem = NSMenuItem(title: doneOn ? "🔔 Claude закончил: уведомление ✓" : "🔔 Claude закончил: уведомление — выкл",
+                                  action: #selector(toggleClaudeDone), keyEquivalent: "")
+        doneItem.target = self
+        menu.addItem(doneItem)
+        if doneOn {
+            let soundOn = UserDefaults.standard.object(forKey: "claudeDoneSound") as? Bool ?? true
+            let soundItem = NSMenuItem(title: soundOn ? "      ⮑ Звук ✓" : "      ⮑ Звук — выкл",
+                                       action: #selector(toggleClaudeDoneSound), keyEquivalent: "")
+            soundItem.target = self
+            menu.addItem(soundItem)
+            let hookItem = NSMenuItem(title: claudeDoneHookInstalled ? "      ⮑ Подключено к Claude Code ✓" : "      ⮑ Подключить к Claude Code…",
+                                      action: #selector(connectClaudeDone), keyEquivalent: "")
+            hookItem.target = self
+            menu.addItem(hookItem)
+        }
+
         menu.addItem(.separator())
 
         // Зрение по экрану — копилот видит демо/код/таблицы клиента на звонке (гибрид).
@@ -813,13 +897,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             brain = nil
         }
 
+        // Deepgram — основной движок (поток с разметкой говорящих), whisper — запасной.
+        let dgKey = config.deepgramEnabled ? DeepgramSettings.loadAPIKey() : nil
+        // Живой запасной путь — сразу локальный whisper: если поток Deepgram опоздал,
+        // сеть плохая и разовая отправка куска тоже тянется (22.11: 24 с на 20-сек кусок).
         let provider = WhisperServerProvider(url: config.whisperURL, language: config.language)
+        let live = dgKey.map { DeepgramLiveSession(apiKey: $0, language: config.language) }
+        AudioRecorder.log("STT engine: \(live != nil ? "deepgram stream + whisper fallback" : "whisper only")")
         let rec = AudioRecorder(chunkSeconds: config.chunkSeconds, provider: provider, sessionDir: sessionDir,
-                                inputDevicePrefs: config.callInputDevicePrefs)
+                                inputDevicePrefs: config.callInputDevicePrefs, liveSTT: live)
         rec.onTranscript = { [weak self] sequence, text in
-            guard let self = self, !TextFilter.isHallucination(text) else { return }
+            guard let self = self, !TextFilter.isHallucination(SpeakerFormat.stripLabels(text)) else { return }
             self.store.set(sequence: sequence, text: text)
             self.brain?.appendTranscript(text)
+            self.syncFiles()
+        }
+        rec.onPartialTranscript = { [weak self] sequence, text in
+            guard let self = self, self.recording,
+                  !TextFilter.isHallucination(SpeakerFormat.stripLabels(text)) else { return }
+            self.store.set(sequence: sequence, text: text)
             self.syncFiles()
         }
         rec.onError = { [weak self] msg in self?.handleRecorderError(msg) }
@@ -1039,7 +1135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncFiles()
         AudioRecorder.log("STT degraded — audio capture continues: \(message)")
         assistant.append("⚠️ \(message). Аудиозапись продолжается; этот фрагмент восстановим из итогового файла.")
-        solarIsland?.showWarning("Whisper не ответил вовремя. Звук продолжает записываться.")
+        solarIsland?.showWarning("Распознавание не ответило вовремя. Звук продолжает записываться.")
     }
 
     private func handleTranscriptionRecovered() {
@@ -1069,7 +1165,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                      completion: (() -> Void)? = nil) {
         let failed = SessionRecovery.failedChunkFiles(in: sessionDir)
         guard !failed.isEmpty else { completion?(); return }
-        let provider = WhisperServerProvider(url: config.whisperURL, language: config.language)
+        let provider = makeChunkProvider(
+            deepgramKey: config.deepgramEnabled ? DeepgramSettings.loadAPIKey() : nil)
         AudioRecorder.log("STT recovery started session=\(sessionDir.lastPathComponent) chunks=\(failed.count)")
         Task { @MainActor in
             let recovered = await SessionRecovery.recoverFailedChunks(
@@ -1088,6 +1185,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             completion?()
         }
+    }
+
+    /// Дораспознавание кусков после звонка: Deepgram REST → при ошибке локальный whisper.
+    private func makeChunkProvider(deepgramKey: String?) -> TranscriptionProvider {
+        let whisper = WhisperServerProvider(url: config.whisperURL, language: config.language)
+        guard let key = deepgramKey else { return whisper }
+        return FallbackTranscriptionProvider(
+            primary: DeepgramPrerecordedProvider(apiKey: key, language: config.language),
+            fallback: whisper, primaryName: "deepgram", fallbackName: "whisper")
     }
 
     @objc private func showTranscript() {

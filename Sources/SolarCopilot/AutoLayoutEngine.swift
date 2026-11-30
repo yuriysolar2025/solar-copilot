@@ -47,6 +47,46 @@ enum AutoLayoutEngine {
         return nil
     }
 
+    /// Знаки латинской раскладки, под которыми в русской стоят буквы: . = ю , = б ; = ж ' = э [ = х ] = ъ ` = ё
+    /// (и их Shift-варианты). Внутри слова, набранного не в той раскладке, это буквы, а не разделители.
+    static let layoutPunct: Set<Character> = ["`", "[", "]", ";", "'", ",", ".", "~", "{", "}", ":", "\"", "<", ">"]
+
+    private static func isLatin(_ c: Character) -> Bool {
+        c.unicodeScalars.allSatisfy { ($0.value >= 65 && $0.value <= 90) || ($0.value >= 97 && $0.value <= 122) }
+    }
+    private static func isCyr(_ c: Character) -> Bool {
+        c.unicodeScalars.allSatisfy { $0.value >= 0x0400 && $0.value <= 0x04FF }
+    }
+
+    /// Слово целиком до пробела, возможно со «знаками-буквами» внутри («k.,jq» = «любой», «<fkb» = «Бали»).
+    /// nil = не трогать. Иначе (чем заменить всё слово, нужна ли РУССКАЯ раскладка дальше). 30.11.2026.
+    static func analyzeToken(_ token: String) -> (String, Bool)? {
+        if token.allSatisfy({ $0.isLetter }) { return analyze(token) }
+        let chars = Array(token)
+        guard chars.count >= 2, chars.count <= 40 else { return nil }
+        guard chars.allSatisfy({ isLatin($0) || layoutPunct.contains($0) }) else { return nil }
+        guard chars.filter({ isLatin($0) }).count >= 2 else { return nil }
+        var a = 0, b = chars.count
+        while a < b, layoutPunct.contains(chars[a]) { a += 1 }
+        while b > a, layoutPunct.contains(chars[b - 1]) { b -= 1 }
+        let core = String(chars[a..<b])
+        if hasInnerUppercase(String(core.filter { $0.isLetter })) { return nil }                 // camelCase = код
+        if core.allSatisfy({ $0.isLetter }), valid(core, "en") { return nil }                    // обычное английское слово со знаками
+        // Пробуем перевести слово в русскую раскладку: сначала целиком, потом считая крайние знаки настоящими знаками.
+        for start in [0, a] where start == 0 || a > 0 {
+            for cut in 0...(chars.count - b) {
+                let end = chars.count - cut
+                guard end - start >= 3 else { continue }
+                let cand = String(chars[start..<end])
+                let (conv, _) = LayoutSwitcher.convert(cand)
+                if conv.allSatisfy({ isCyr($0) }), valid(conv, "ru") {
+                    return (String(chars[0..<start]) + conv + String(chars[end...]), true)
+                }
+            }
+        }
+        return nil
+    }
+
     /// Консервативная коррекция русской опечатки в уже верной раскладке.
     /// Пока безопасно исправляем только одну перестановку соседних букв: системный
     /// русский словарь иногда считает нормальное слово ошибкой и для обычной замены

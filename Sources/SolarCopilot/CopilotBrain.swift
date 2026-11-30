@@ -159,6 +159,9 @@ final class CopilotBrain {
     }
 
     /// Транскрипт-чанк из AudioRecorder (уже отфильтрованный от галлюцинаций).
+    /// Подсказка модели про метки говорящих Deepgram.
+    static let speakerHint = "строки [Спикер N] — разные голоса по распознавателю, номер сам по себе не имя; кто есть кто, понимай по смыслу (Юрий обычно ведёт разговор); строки без метки — говорящий не определён"
+
     func appendTranscript(_ line: String) {
         let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
@@ -288,7 +291,7 @@ final class CopilotBrain {
         ПРЕДЫДУЩИЕ ПОДСКАЗКИ (не повторять):
         \(prevSug)
 
-        ТРАНСКРИПТ ПОСЛЕДНИХ РЕПЛИК:
+        ТРАНСКРИПТ ПОСЛЕДНИХ РЕПЛИК (\(CopilotBrain.speakerHint)):
         \(transcriptTail)
 
         КОГДА ПОДСКАЗЫВАТЬ (приоритет сверху вниз):
@@ -352,7 +355,7 @@ final class CopilotBrain {
         УЖЕ ВЫДАННЫЕ СТРОКИ (не дублировать):
         \(prevSug)
 
-        ТРАНСКРИПТ ПОСЛЕДНИХ 30 РЕПЛИК:
+        ТРАНСКРИПТ ПОСЛЕДНИХ 30 РЕПЛИК (\(CopilotBrain.speakerHint)):
         \(transcriptTail)
 
         Реши какой тип сейчас уместен (приоритет: 💡 > 💬 > 📌 > 🔔):
@@ -397,7 +400,7 @@ final class CopilotBrain {
         ЗАМЕТКИ ЮРИЯ В ПРОЦЕССЕ:
         \(userNotes.map { "- \($0)" }.joined(separator: "\n").ifEmpty("пусто"))
 
-        ПОЛНЫЙ ТРАНСКРИПТ:
+        ПОЛНЫЙ ТРАНСКРИПТ (\(CopilotBrain.speakerHint)):
         \(full)
 
         ПЕРСОНА И ЧЕК-ЛИСТ (для оценки что закрыто/не закрыто):
@@ -447,7 +450,7 @@ final class CopilotBrain {
         ПРОФИЛЬ ЮРИЯ И ПРАВИЛА LISTEN-MODE:
         \(listenDoc)
 
-        ПОЛНЫЙ ТРАНСКРИПТ:
+        ПОЛНЫЙ ТРАНСКРИПТ (\(CopilotBrain.speakerHint)):
         \(full)
 
         Сформируй итоговый отчёт строго по структуре:

@@ -6,6 +6,8 @@ struct AppConfig {
     var whisperURL: URL
     var chunkSeconds: Double
     var language: String
+    /// Deepgram — основной распознаватель звонков (ключ ~/.config/deepgram/api_key).
+    var deepgramEnabled: Bool
     var recordingsDir: URL
 
     // Phase 2 — «мозг» (подсказки + сводка). Всё подменяемо через настройки/UserDefaults.
@@ -142,6 +144,7 @@ struct AppConfig {
             whisperURL: url,
             chunkSeconds: chunk > 0 ? chunk : 20,
             language: lang.isEmpty ? "ru" : lang,
+            deepgramEnabled: d.object(forKey: "deepgramEnabled") as? Bool ?? true,
             recordingsDir: recDir,
             assistantEnabled: assistant,
             suggestionIntervalSec: interval > 0 ? interval : 45,

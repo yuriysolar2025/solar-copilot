@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Carbon
 
 /// Переключатель раскладки (замена Punto Switcher / Caramba), Phase «layout».
@@ -60,30 +61,144 @@ final class LayoutSwitcher {
                 Self.logf("fix: выделение = \"\(sel.prefix(40))\"")
                 self.convertAndPaste(sel, restore: savedItems, reselect: false)
             } else {
-                // 3) Выделения нет → выделить слово слева (Option+Shift+Left) и скопировать.
-                Self.logf("fix: выделения нет → выделяю последнее слово")
-                pb.clearContents()
-                pb.setString(sentinel, forType: .string)
-                let cc2 = pb.changeCount
-                Self.postChord(virtualKey: CGKeyCode(kVK_LeftArrow), flags: [.maskAlternate, .maskShift])
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                    Self.postCmd(virtualKey: CGKeyCode(kVK_ANSI_C))   // Cmd+C
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
-                        let word = pb.string(forType: .string)
-                        let gotWord = (pb.changeCount != cc2) && word != nil && word != sentinel
-                        if gotWord, let w = word, !w.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Self.logf("fix: слово = \"\(w.prefix(40))\"")
-                            // слово уже выделено (Option+Shift+Left) → Cmd+V заменит его
-                            self.convertAndPaste(w, restore: savedItems, reselect: false)
-                        } else {
-                            Self.logf("fix: нечего конвертировать → откат буфера")
-                            Self.restore(pb, savedItems)
-                            self.finish()
+                // 3) Выделения нет → берём слово слева ЦЕЛИКОМ, до пробела (30.11.2026).
+                // Option+Shift+Left останавливается на знаках, а в чужой раскладке знаки — это буквы
+                // («k.,jq» = «любой»), поэтому расширяем выделение по слову, пока не дойдём до пробела.
+                Self.logf("fix: выделения нет → выделяю слово до пробела")
+                self.extendAndCopy(step: 1, prev: nil, sentinel: sentinel, saved: savedItems)
+            }
+        }
+    }
+
+    /// Шаг поиска слова: расширить выделение на слово влево, скопировать, решить — хватит или ещё.
+    private func extendAndCopy(step: Int, prev: String?, sentinel: String, saved: [NSPasteboardItem]) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(sentinel, forType: .string)
+        let cc = pb.changeCount
+        Self.postChord(virtualKey: CGKeyCode(kVK_LeftArrow), flags: [.maskAlternate, .maskShift])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            Self.postCmd(virtualKey: CGKeyCode(kVK_ANSI_C))   // Cmd+C
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+                guard let self = self else { return }
+                let copied = pb.string(forType: .string)
+                let got = (pb.changeCount != cc) && copied != nil && copied != sentinel
+                guard let t = got ? copied : prev else {
+                    Self.logf("fix: нечего конвертировать → откат буфера")
+                    Self.restore(pb, saved); self.finish(); return
+                }
+                guard let token = Self.tokenDecision(t, prev: prev, step: step) else {
+                    self.extendAndCopy(step: step + 1, prev: t, sentinel: sentinel, saved: saved)
+                    return
+                }
+                guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    Self.logf("fix: нечего конвертировать → откат буфера")
+                    // снять лишнее выделение: курсор обратно в правый край
+                    Self.postChord(virtualKey: CGKeyCode(kVK_RightArrow), flags: [])
+                    Self.restore(pb, saved); self.finish(); return
+                }
+                Self.logf("fix: слово = \"\(token.prefix(40))\" (шагов \(step))")
+                if token == t {
+                    // выделено ровно слово → Cmd+V заменит его
+                    self.convertAndPaste(token, restore: saved, reselect: false)
+                } else {
+                    // выделили лишнее (предыдущее слово) → курсор в правый край и выделить ровно слово
+                    Self.postChord(virtualKey: CGKeyCode(kVK_RightArrow), flags: [])
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        for _ in 0..<token.count {
+                            Self.postChord(virtualKey: CGKeyCode(kVK_LeftArrow), flags: [.maskShift])
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08 + 0.004 * Double(token.count)) {
+                            self.convertAndPaste(token, restore: saved, reselect: false)
                         }
                     }
                 }
             }
         }
+    }
+
+    /// По скопированному куску решает, что конвертировать. nil = пробела ещё не видно, расширять дальше.
+    /// Возвращает слово после последнего пробела (с хвостовыми пробелами, если курсор стоял после них).
+    static func tokenDecision(_ t: String, prev: String?, step: Int) -> String? {
+        func isSpace(_ c: Character) -> Bool { c.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) } }
+        let chars = Array(t)
+        var end = chars.count
+        while end > 0, isSpace(chars[end - 1]) { end -= 1 }
+        if let i = chars[0..<end].lastIndex(where: isSpace) {
+            return String(chars[(i + 1)...])
+        }
+        if t == prev || step >= 8 || end > 60 { return t }   // начало поля / слишком длинно — берём что есть
+        return nil
+    }
+
+    // MARK: - Быстрый путь: читаем поле напрямую (Accessibility), без буфера обмена (30.11.2026)
+
+    /// true = сделано (или делать нечего, но поле мы прочитали). false = поле так не умеет, нужен другой путь.
+    func fixViaAccessibility() -> Bool {
+        guard !isBusy, !UserDefaults.standard.bool(forKey: "layoutAXDisabled") else { return false }
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.25)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let f = focused, CFGetTypeID(f) == AXUIElementGetTypeID() else { return false }
+        let el = f as! AXUIElement
+        AXUIElementSetMessagingTimeout(el, 0.25)
+        var settable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
+              settable.boolValue else { return false }
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rv = rangeRef, CFGetTypeID(rv) == AXValueGetTypeID() else { return false }
+        var caret = CFRange()
+        guard AXValueGetValue(rv as! AXValue, .cfRange, &caret) else { return false }
+
+        func text(_ r: CFRange) -> String? {
+            var rr = r
+            guard r.length > 0, let v = AXValueCreate(.cfRange, &rr) else { return nil }
+            var out: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(el, kAXStringForRangeParameterizedAttribute as CFString, v, &out) == .success else { return nil }
+            return out as? String
+        }
+        func select(_ r: CFRange) -> Bool {
+            var rr = r
+            guard let v = AXValueCreate(.cfRange, &rr) else { return false }
+            return AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, v) == .success
+        }
+
+        var target = caret
+        let original: String
+        if caret.length > 0 {
+            guard let sel = text(caret) else { return false }
+            original = sel
+        } else {
+            let start = max(0, caret.location - 120)
+            guard let before = text(CFRange(location: start, length: caret.location - start)),
+                  let token = Self.tokenDecision(before, prev: before, step: 99),
+                  !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            let len = (token as NSString).length
+            target = CFRange(location: caret.location - len, length: len)
+            original = token
+        }
+        let (converted, toRussian) = Self.convert(original)
+        guard converted != original else {
+            Self.logf("fix(AX): текст без конвертируемых символов → ничего не делаю")
+            return true
+        }
+        guard select(target) else { return false }
+        guard AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, converted as CFString) == .success else {
+            _ = select(caret); return false
+        }
+        // Проверка: поле действительно изменилось? (часть приложений отвечает «успех» и ничего не делает)
+        let newLen = (converted as NSString).length
+        guard text(CFRange(location: target.location, length: newLen)) == converted else {
+            _ = select(caret)
+            Self.logf("fix(AX): поле не приняло замену → обычный путь")
+            return false
+        }
+        _ = select(CFRange(location: target.location + newLen, length: 0))
+        Self.selectLayout(russian: toRussian)
+        Self.logf("fix(AX): \"\(original.prefix(40))\" → \"\(converted.prefix(40))\" (→\(toRussian ? "RU" : "EN"))")
+        return true
     }
 
     // MARK: - Конвертация + вставка

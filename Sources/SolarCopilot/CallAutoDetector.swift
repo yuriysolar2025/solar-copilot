@@ -24,6 +24,16 @@ final class CallAutoDetector {
         ("com.microsoft.edgemac", "браузер", 15),
         ("ru.yandex.desktop.yandex-browser", "браузер", 15),
     ]
+    /// Вебинары и встречи, где только слушаешь (микрофон выключен): эти приложения играют звук
+    /// дольше minSeconds — считаем, что идёт звонок (23.11.2026, CopilotMac). Telegram/WhatsApp
+    /// и браузеры сюда не входят: у них звук бывает от голосовых и видео.
+    private static let listenApps: [(prefix: String, name: String, minSeconds: Double)] = [
+        ("us.zoom.xos", "Zoom (слушаю)", 20),
+        ("com.microsoft.teams", "Teams (слушаю)", 20),
+        ("com.cisco.webexmeetingsapp", "Webex (слушаю)", 20),
+        ("Cisco-Systems.Spark", "Webex (слушаю)", 20),
+        ("ru.yandex.desktop.telemost", "Телемост (слушаю)", 20),
+    ]
     /// Сколько микрофон должен быть свободен, чтобы считать звонок законченным.
     private let endGraceSeconds: Double = 15
 
@@ -76,7 +86,7 @@ final class CallAutoDetector {
             return
         }
 
-        for app in Self.callApps {
+        for app in Self.callApps + Self.listenApps {
             guard let since = activeSince[app.name], now.timeIntervalSince(since) >= app.minSeconds else { continue }
             inCall = true
             idleSince = nil
@@ -93,14 +103,16 @@ final class CallAutoDetector {
     /// поэтому собираем по имени приложения.
     private static func callAppsUsingMic() -> Set<String> {
         guard #available(macOS 14.2, *) else { return [] }
-        var inputs = Set<String>(), outputs = Set<String>()
+        var inputs = Set<String>(), outputs = Set<String>(), listening = Set<String>()
         for id in processObjects() {
-            guard let bid = bundleID(id),
-                  let app = callApps.first(where: { bid.hasPrefix($0.prefix) }) else { continue }
+            guard let bid = bundleID(id) else { continue }
+            let out = uint32(id, kAudioProcessPropertyIsRunningOutput) == 1
+            if let l = listenApps.first(where: { bid.hasPrefix($0.prefix) }), out { listening.insert(l.name) }
+            guard let app = callApps.first(where: { bid.hasPrefix($0.prefix) }) else { continue }
             if uint32(id, kAudioProcessPropertyIsRunningInput) == 1 { inputs.insert(app.name) }
-            if uint32(id, kAudioProcessPropertyIsRunningOutput) == 1 { outputs.insert(app.name) }
+            if out { outputs.insert(app.name) }
         }
-        return inputs.intersection(outputs)
+        return inputs.intersection(outputs).union(listening)
     }
 
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
