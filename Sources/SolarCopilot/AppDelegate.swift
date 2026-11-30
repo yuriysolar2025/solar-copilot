@@ -24,7 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sessionStartedAt: Date?
     private var callMarkers: [String] = []
     private var menuBarEnabled: Bool {
-        UserDefaults.standard.object(forKey: "solarMenuBarEnabled") as? Bool ?? false
+        UserDefaults.standard.object(forKey: "solarMenuBarEnabled") as? Bool ?? AppConfig.load().publicMode   // у участников значок есть сразу
     }
 
     // Phase 3 — memo-диктофон (замена ⌘F5), независим от копилота
@@ -80,10 +80,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let s = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
               let c = URLComponents(string: s) else { return }
         if c.host == "settings" { openSettings(); return }     // solarcopilot://settings — открыть окно настроек
-        guard c.host == "done" else { return }
+        guard c.host == "done" || c.host == "event" else { return }
         var q: [String: String] = [:]
         for item in c.queryItems ?? [] { q[item.name] = item.value ?? "" }
-        DoneToast.shared.show(title: q["title"] ?? "", body: q["body"] ?? "", app: q["app"])
+        DoneToast.shared.handle(host: c.host, query: q)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -187,41 +187,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu()
     }
 
-    /// Хук уже прописан в настройках Claude Code?
-    private var claudeDoneHookInstalled: Bool {
-        let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json")
-        guard let s = try? String(contentsOf: f, encoding: .utf8) else { return false }
-        return s.contains("notify-done.sh")
+    private var claudeDoneHookInstalled: Bool { DoneToast.hookInstalled }
+
+    @objc private func connectClaudeDone() {
+        DoneToast.shared.connectToClaudeCode()
+        rebuildMenu()
     }
 
-    /// Ставит Stop-хук Claude Code из ресурсов приложения (claude-done/install.sh) и показывает итог.
-    @objc private func connectClaudeDone() {
-        let alert = NSAlert()
-        guard let script = Bundle.main.resourceURL?.appendingPathComponent("claude-done/install.sh"),
-              FileManager.default.fileExists(atPath: script.path) else {
-            alert.messageText = "Не нашёл установщик внутри приложения"
-            alert.informativeText = "Переустановите Solar Copilot из свежего архива."
-            alert.runModal(); return
-        }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        p.arguments = [script.path]
-        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-        do { try p.run(); p.waitUntilExit() } catch {
-            alert.messageText = "Не получилось подключить"; alert.informativeText = error.localizedDescription
-            alert.runModal(); return
-        }
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if p.terminationStatus == 0 {
-            alert.messageText = "Уведомление «Claude закончил» подключено"
-            alert.informativeText = "Откройте новую сессию Claude Code: после каждого ответа в правом верхнем углу появится плашка. Выключить её или звук можно в этом же меню."
-        } else {
-            alert.messageText = "Не получилось подключить"
-            alert.informativeText = out.isEmpty ? "Установщик завершился с ошибкой." : out
-        }
-        alert.runModal()
-        rebuildMenu()
+    /// Приложение уже запущено, а его открыли ещё раз (из «Программ», Spotlight): показываем окно.
+    /// Без этого у программы без значка в строке меню не было видимого входа.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettings()
+        return true
     }
 
     @objc private func toggleLayoutAuto() {
@@ -776,6 +753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if doneOn {
             DoneToast.shared.onChange = { [weak self] in self?.rebuildMenu() }
             menu.addItem(DoneToast.shared.soundMenuItem())
+            menu.addItem(DoneToast.shared.askMenuItem())
             let hookItem = NSMenuItem(title: claudeDoneHookInstalled ? "      ⮑ Подключено к Claude Code ✓" : "      ⮑ Подключить к Claude Code…",
                                       action: #selector(connectClaudeDone), keyEquivalent: "")
             hookItem.target = self
